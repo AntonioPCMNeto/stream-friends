@@ -116,12 +116,10 @@ async function createMicChain(rawStream) {
   return { graph: { rawStream, sourceNode, workletNode, gainNode, destNode }, stream: destNode.stream };
 }
 
-async function applyNoiseSuppression(rawStream) {
-  const chain = await createMicChain(rawStream);
-  // Also clears a stale graph from a previous capture, so it can't linger and
-  // get torn down as if it still belonged to what's now state.micStream.
-  noiseSuppressionGraph = chain ? chain.graph : null;
-  return chain ? chain.stream : rawStream;
+// A raw capture run through the chain above, or the raw stream itself without
+// Web Audio. Touches no module state, so a stale capture can be released whole.
+async function processMic(rawStream) {
+  return (await createMicChain(rawStream)) || { graph: null, stream: rawStream };
 }
 
 function teardownGraph(graph) {
@@ -140,14 +138,9 @@ function teardownNoiseSuppression() {
   noiseSuppressionGraph = null;
 }
 
-// captureMic() + applyNoiseSuppression() in one step — what joinVoice and
-// switchMicDevice actually call. Keeps the raw getUserMedia call separate
-// from the graph-building since the fallback-to-'default'-device retry in
-// joinVoice needs the raw capture to potentially fail and be retried before
-// any processing graph exists.
-async function captureProcessedMic(deviceId) {
-  const rawStream = await captureMic(deviceId);
-  return applyNoiseSuppression(rawStream);
+function releaseMic({ graph, stream }) {
+  teardownGraph(graph);
+  stream.getTracks().forEach((t) => t.stop());
 }
 
 function startMonitorLoop() {
@@ -265,6 +258,10 @@ function saveDevicePref(key, value) {
 let currentMicDeviceId = loadDevicePref(MIC_PREF_KEY);
 let currentSpeakerDeviceId = loadDevicePref(SPEAKER_PREF_KEY);
 let micSwitchInFlight = false;
+// Bumped by leaveVoice: a capture started before that belongs to a call that is
+// over, and gets released instead of used.
+let voiceSession = 0;
+let joiningSession = null;
 
 // setSinkId (choosing which speaker/headset voice plays out of) is
 // Chrome/Edge-only — Firefox and Safari have no equivalent API. The row is
@@ -566,14 +563,21 @@ async function switchMicDevice(deviceId) {
     return;
   }
   micSwitchInFlight = true;
+  const session = voiceSession;
   const previousStream = state.micStream;
-  const previousGraph = noiseSuppressionGraph; // captureProcessedMic overwrites the module-level one below on success
+  const previousGraph = noiseSuppressionGraph;
 
   try {
-    const stream = await captureProcessedMic(deviceId);
+    const mic = await processMic(await captureMic(deviceId));
+    if (session !== voiceSession) {
+      releaseMic(mic);
+      return;
+    }
+    const { stream } = mic;
     const track = stream.getAudioTracks()[0];
     track.enabled = micShouldBeEnabled();
 
+    noiseSuppressionGraph = mic.graph;
     state.micStream = stream;
     currentMicDeviceId = deviceId;
     detachAnalyser('local');
@@ -586,6 +590,7 @@ async function switchMicDevice(deviceId) {
     previousStream?.getTracks().forEach((t) => t.stop());
   } catch (err) {
     console.error('Failed to switch microphone:', err);
+    if (session !== voiceSession) return;
     showToast('Não foi possível trocar o microfone.', 'error');
     micSelects.forEach((select) => { select.value = currentMicDeviceId; }); // revert the dropdowns to what's actually active
   } finally {
@@ -617,14 +622,12 @@ function handleSpeakerSelectChange(event) {
   audioSinks.forEach((audio) => applySpeakerSink(audio));
 }
 
-// Exported so lobby.js can auto-connect when a Discord-style voice channel
-// row is clicked, the same way clicking joinBtn does below.
-export async function joinVoice() {
-  if (state.isInVoice) return;
-  stopMicTest(); // free the device the meter may be holding
-  let stream = null;
+// The saved (or default) mic through the processing chain, or null to join
+// listen-only.
+async function openJoinMic() {
+  let raw = null;
   try {
-    stream = await captureMic(currentMicDeviceId);
+    raw = await captureMic(currentMicDeviceId);
   } catch (err) {
     // The saved device (e.g. unplugged since last time) may simply no longer
     // exist — retry against whatever the OS considers default before giving
@@ -632,14 +635,14 @@ export async function joinVoice() {
     let failure = err;
     if (currentMicDeviceId !== 'default') {
       try {
-        stream = await captureMic('default');
+        raw = await captureMic('default');
         currentMicDeviceId = 'default';
         saveDevicePref(MIC_PREF_KEY, 'default');
       } catch (err2) {
         failure = err2;
       }
     }
-    if (!stream) {
+    if (!raw) {
       // No usable mic (none plugged in, or permission denied) — join
       // listen-only instead of refusing.
       console.error('Failed to capture microphone:', failure);
@@ -652,7 +655,26 @@ export async function joinVoice() {
     }
   }
 
-  if (stream) stream = await applyNoiseSuppression(stream); // the raw capture above, now denoised (or unchanged, if unavailable)
+  return raw && processMic(raw);
+}
+
+// Exported so lobby.js can auto-connect when a Discord-style voice channel
+// row is clicked, the same way clicking joinBtn does below.
+export async function joinVoice() {
+  const session = voiceSession;
+  if (state.isInVoice || joiningSession === session) return;
+  joiningSession = session;
+  stopMicTest(); // free the device the meter may be holding
+  const mic = await openJoinMic().finally(() => {
+    if (joiningSession === session) joiningSession = null;
+  });
+  // The room was left while the mic was opening.
+  if (session !== voiceSession) {
+    if (mic) releaseMic(mic);
+    return;
+  }
+  const stream = mic?.stream || null;
+  noiseSuppressionGraph = mic?.graph || null;
 
   state.micStream = stream;
   state.isInVoice = true;
@@ -660,8 +682,7 @@ export async function joinVoice() {
   state.isDeafened = false;
   applyMicEnabled();
   attachAnalyser('local', stream);
-  await populateMicSelect();
-  populateSpeakerSelect();
+  refreshAudioDevices();
   setVoiceUI();
   refreshParticipants();
   if (stream) showToast('Você entrou no áudio.');
@@ -672,6 +693,7 @@ export async function joinVoice() {
 }
 
 function leaveVoice({ silent = false } = {}) {
+  voiceSession++;
   const wasInVoice = state.isInVoice;
   if (wasInVoice && !silent) playCue(playLeaveSound);
   state.micStream?.getTracks().forEach((t) => t.stop());

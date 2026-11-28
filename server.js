@@ -187,6 +187,8 @@ const MAX_CLIENT_ID_LENGTH = 100;
 const MAX_ACCESS_TOKEN_LENGTH = 4096;
 const MAX_CHAT_MESSAGE_LENGTH = 500;
 const PURPOSES = ['screen', 'webcam', 'voice'];
+// Events whose handlers take only a callback, or check their payload themselves.
+const SELF_CHECKING_EVENTS = new Set(['livekit-token', 'livekit-native-token', 'livekit-watch-token']);
 
 function isValidRoomId(roomId) {
   return typeof roomId === 'string' && roomId.length > 0 && roomId.length <= MAX_ROOM_ID_LENGTH;
@@ -317,6 +319,12 @@ function broadcastVoiceOccupancy(roomId) {
 io.on('connection', (socket) => {
   console.log('User connected:', socket.id);
 
+  // The handlers below destructure their payload, and a throw inside one takes
+  // the whole process (every room) down, so a non-object never reaches them.
+  socket.use(([event, payload], next) => {
+    if (SELF_CHECKING_EVENTS.has(event) || (payload && typeof payload === 'object')) next();
+  });
+
   socket.on('join-room', async ({ roomId, username, clientId, accessToken }) => {
     // A channel switch disconnects+reconnects the socket and rejoins on
     // 'connect' (see lobby.js), so a fast round of switching is legitimate —
@@ -330,6 +338,9 @@ io.on('connection', (socket) => {
     // spoofed. Not signed in (or verification failed) just means "guest",
     // never a rejected join.
     const account = await verifyAccount(accessToken);
+    // They left while we were verifying: 'disconnect' already ran and found
+    // nothing to clean up, so adding them now would leave a ghost in the room.
+    if (!socket.connected) return;
     const userId = account?.userId ?? null;
     const finalUsername = account?.username || username;
 

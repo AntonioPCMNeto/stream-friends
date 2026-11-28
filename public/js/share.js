@@ -34,6 +34,10 @@ function webcamVideoConstraints(facingMode) {
 // switching can't overlap either.
 let screenCaptureInFlight = false;
 let webcamCaptureInFlight = false;
+// Bumped by stopSharing/stopWebcam (leaving the room calls both): a capture that
+// resolves after that is released instead of going live.
+let screenSession = 0;
+let webcamSession = 0;
 
 // Wires a row of segmented buttons: clicking one marks it active and
 // updates the group's data-value, which the Start button reads later.
@@ -95,6 +99,7 @@ function closePanel() { sharePanel.classList.add('hidden'); }
 // doesn't pile a new track on top of a stale one.
 // Safe to call even when not currently sharing (e.g. on room exit).
 export function stopSharing() {
+  screenSession++;
   const wasSharing = !!state.screenStream;
   if (state.screenStream) {
     state.screenStream.getTracks().forEach((track) => track.stop());
@@ -114,6 +119,7 @@ export function stopSharing() {
 // Same as stopSharing() but for the webcam stream. Safe to call even when
 // not currently sharing (e.g. on room exit).
 export function stopWebcam() {
+  webcamSession++;
   const wasSharing = !!state.webcamStream;
   if (state.webcamStream) {
     state.webcamStream.getTracks().forEach((track) => track.stop());
@@ -188,6 +194,10 @@ async function captureDisplay() {
   return stream;
 }
 
+function discardScreenCapture(stream) {
+  stream.getTracks().forEach((t) => { t.onended = null; t.stop(); });
+}
+
 function reportCaptureError(err, isWebcam = false) {
   console.error(`Failed to capture ${isWebcam ? 'webcam' : 'screen'}:`, err);
   // getDisplayMedia/getUserMedia don't distinguish "user clicked Cancel"
@@ -213,9 +223,11 @@ async function startSharing() {
   }
 
   screenCaptureInFlight = true;
+  const session = screenSession;
   try {
     const stream = await captureDisplay();
     if (!stream) return; // picker cancelled
+    if (session !== screenSession) return discardScreenCapture(stream);
 
     state.screenStream = stream;
     state.isSharingScreen = true;
@@ -243,11 +255,16 @@ async function startWebcam() {
   }
 
   webcamCaptureInFlight = true;
+  const session = webcamSession;
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
       video: webcamVideoConstraints(state.webcamFacing),
       audio: true,
     });
+    if (session !== webcamSession) {
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
     // Device unplugged / permission revoked mid-call.
     stream.getVideoTracks()[0].onended = () => stopWebcam();
 
@@ -273,12 +290,15 @@ async function startWebcam() {
 async function switchSource() {
   if (!state.isSharingScreen || screenCaptureInFlight) return;
   screenCaptureInFlight = true;
+  const session = screenSession;
   const previous = state.screenStream;
   try {
     const stream = await captureDisplay();
     if (!stream) return; // picker cancelled — current share untouched
+    if (session !== screenSession) return discardScreenCapture(stream);
 
     await replaceOutgoingStream('screen', stream);
+    if (session !== screenSession) return discardScreenCapture(stream);
     state.screenStream = stream;
     renderTiles(); // repoints the local preview
     refreshCaptureThrottle();
@@ -307,6 +327,7 @@ async function switchCamera() {
   if (!state.isSharingWebcam || webcamCaptureInFlight) return;
   webcamCaptureInFlight = true;
 
+  const session = webcamSession;
   const previous = state.webcamStream;
   const audioTrack = previous.getAudioTracks()[0] || null;
   const nextFacing = state.webcamFacing === 'environment' ? 'user' : 'environment';
@@ -326,7 +347,12 @@ async function switchCamera() {
     newStream.addTrack(newVideo);
     if (audioTrack) newStream.addTrack(audioTrack);
 
-    await replaceOutgoingStream('webcam', newStream);
+    if (session === webcamSession) await replaceOutgoingStream('webcam', newStream);
+    if (session !== webcamSession) {
+      newVideo.onended = null;
+      newVideo.stop();
+      return;
+    }
     state.webcamStream = newStream;
     state.webcamFacing = nextFacing;
     renderTiles();
@@ -337,7 +363,7 @@ async function switchCamera() {
     showToast('Não foi possível trocar de câmera.', 'error');
     if (newVideo) newVideo.onended = null;
     newVideo?.stop();
-    stopWebcam();
+    if (session === webcamSession) stopWebcam();
   } finally {
     webcamCaptureInFlight = false;
   }
