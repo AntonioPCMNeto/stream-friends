@@ -52,6 +52,23 @@ test('signal is only relayed to a peer in the same room', async () => {
   eve.close();
 });
 
+test('a malformed payload is dropped instead of taking the server down', async () => {
+  const socket = await connect();
+  const events = ['join-room', 'profile-updated', 'signal', 'share-status', 'watch-server', 'watch-status', 'view-channel', 'chat-message'];
+  events.forEach((event) => {
+    socket.emit(event);
+    socket.emit(event, null);
+    socket.emit(event, 'text');
+  });
+  await wait(100);
+
+  const joined = new Promise((resolve) => socket.once('existing-peers', resolve));
+  socket.emit('join-room', { roomId: 'room-malformed', username: 'Mallory' });
+  assert.deepStrictEqual(await joined, []);
+
+  socket.close();
+});
+
 test('signal is relayed between peers in the same room', async () => {
   const alice = await connect();
   const bob = await connect();

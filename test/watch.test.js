@@ -23,6 +23,8 @@ const restServer = http.createServer((req, res) => {
     const wanted = (url.searchParams.get('id') || '').replace(/^eq\./, '');
     const allowed = MEMBER_CHANNELS[token] || [];
     res.end(JSON.stringify(allowed.includes(wanted) ? [{ id: wanted }] : []));
+  } else if (url.pathname === '/auth/v1/user' && token === 'token-slow') {
+    setTimeout(() => res.end(JSON.stringify({ id: 'user-slow', email: 'slow@example.test', user_metadata: {} })), 300);
   } else if (url.pathname === '/auth/v1/user') {
     res.statusCode = 401;
     res.end(JSON.stringify({ msg: 'invalid token' }));
@@ -111,6 +113,21 @@ test('voice-occupancy tells watchers which socket is sharing', async () => {
 
   alice.close();
   watcher.close();
+});
+
+test('disconnecting while the account is being verified leaves nobody behind', async () => {
+  const quitter = await connect();
+  quitter.emit('join-room', { roomId: 'ghost-room', username: 'Quitter', accessToken: 'token-slow' });
+  await wait(100);
+  quitter.close();
+  await wait(400);
+
+  const observer = await connect();
+  const peers = new Promise((resolve) => observer.once('existing-peers', resolve));
+  observer.emit('join-room', { roomId: 'ghost-room', username: 'Observer' });
+  assert.deepStrictEqual(await peers, []);
+
+  observer.close();
 });
 
 test.after(() => {
