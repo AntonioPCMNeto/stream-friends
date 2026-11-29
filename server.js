@@ -104,6 +104,7 @@ const MAX_USERNAME_LENGTH = 50;
 const MAX_CLIENT_ID_LENGTH = 100;
 const MAX_ACCESS_TOKEN_LENGTH = 4096;
 const MAX_CHAT_MESSAGE_LENGTH = 500;
+const CHANNEL_LOOKUP_TIMEOUT_MS = 3000;
 const PURPOSES = ['screen', 'webcam', 'voice'];
 // Events whose handlers take only a callback, or check their payload themselves.
 const SELF_CHECKING_EVENTS = new Set(['livekit-token', 'livekit-native-token', 'livekit-watch-token']);
@@ -190,12 +191,68 @@ async function persistChatMessage(channelId, text, accessToken) {
 async function canAccessChannel(accessToken, channelId) {
   if (!supabase || !isValidAccessToken(accessToken)) return false;
   try {
-    const { data, error } = await clientAs(accessToken).from('channels').select('id').eq('id', channelId).limit(1);
+    const { data, error } = await clientAs(accessToken)
+      .from('channels')
+      .select('id')
+      .eq('id', channelId)
+      .limit(1)
+      .abortSignal(AbortSignal.timeout(CHANNEL_LOOKUP_TIMEOUT_MS));
     return !error && Array.isArray(data) && data.length > 0;
   } catch (err) {
     console.error('Failed to check channel membership:', err);
     return false;
   }
+}
+
+// The channels this account can see, which is exactly those of its servers.
+// Read once per join, while the token is fresh, so that looking at another
+// channel's chat later doesn't depend on an older client resending a token.
+async function listMemberChannels(accessToken) {
+  if (!supabase || !isValidAccessToken(accessToken)) return new Set();
+  try {
+    const { data, error } = await clientAs(accessToken)
+      .from('channels')
+      .select('id')
+      .abortSignal(AbortSignal.timeout(CHANNEL_LOOKUP_TIMEOUT_MS));
+    return new Set(!error && Array.isArray(data) ? data.map((c) => c.id) : []);
+  } catch (err) {
+    console.error('Failed to list member channels:', err);
+    return new Set();
+  }
+}
+
+// False for an ad-hoc room, and also when Supabase can't say (including before
+// migration 0005 is applied): chat then stays open to whoever has the code.
+async function isServerChannel(channelId) {
+  if (!supabase) return false;
+  try {
+    const { data, error } = await supabase
+      .rpc('is_server_channel', { target_channel_id: channelId })
+      .abortSignal(AbortSignal.timeout(CHANNEL_LOOKUP_TIMEOUT_MS));
+    if (error) console.error('Failed to look up a channel:', error.message);
+    return data === true;
+  } catch (err) {
+    console.error('Failed to look up a channel:', err);
+    return false;
+  }
+}
+
+// A server channel's chat is for that server's members. The room itself
+// (streams, voice) stays open to anyone with the channel link.
+async function canUseChat(socket, accessToken, channelId) {
+  if (socket.data.memberChannels?.has(channelId)) return true;
+  if (!(await isServerChannel(channelId))) return true;
+  return canAccessChannel(accessToken, channelId);
+}
+
+// Runs beside 'join-room' rather than inside it, so getting into a room never
+// waits on Supabase.
+async function openOwnChat(socket, accessToken, channelId) {
+  socket.data.memberChannels = await listMemberChannels(accessToken);
+  const allowed = await canUseChat(socket, accessToken, channelId);
+  if (!socket.connected) return;
+  if (allowed) socket.join(`chat:${channelId}`);
+  else socket.emit('chat-denied', { channelId });
 }
 
 function isValidPurpose(purpose) {
@@ -263,10 +320,6 @@ io.on('connection', (socket) => {
     const finalUsername = account?.username || username;
 
     socket.join(roomId);
-    // Own chat feed, same as any 'view-channel' target (see below) — entering
-    // a room always means viewing its own chat by default, until you peek at
-    // a different channel while staying connected here (voice, share, etc.).
-    socket.join(`chat:${roomId}`);
     socket.data.roomId = roomId;
     socket.data.username = finalUsername;
     socket.data.userId = userId;
@@ -314,6 +367,11 @@ io.on('connection', (socket) => {
 
     // Announce the new peer to everyone already in the room
     socket.to(roomId).emit('viewer-joined', { id: socket.id, username: finalUsername, avatar: account?.avatar ?? null, verified: Boolean(account) });
+
+    // Own chat feed, same as any 'view-channel' target (see below) — entering
+    // a room always means viewing its own chat by default, until you peek at
+    // a different channel while staying connected here (voice, share, etc.).
+    openOwnChat(socket, accessToken, roomId);
   });
 
   // A signed-in client changed their profile picture mid-session. The token is
@@ -490,12 +548,18 @@ io.on('connection', (socket) => {
   // Replaces whatever was previously being peeked at (always the full
   // current set, not a diff) but never drops the socket's own room's chat
   // feed, same as watch-server's pattern for the same reason.
-  socket.on('view-channel', ({ channelId }) => {
+  socket.on('view-channel', async ({ channelId, accessToken }) => {
     if (rateLimited(socket, 'view-channel', 30, 10000)) return;
     if (!isValidRoomId(channelId)) return;
+    const request = (socket.data.viewRequest || 0) + 1;
+    socket.data.viewRequest = request;
+    const allowed = await canUseChat(socket, isValidAccessToken(accessToken) ? accessToken : socket.data.accessToken, channelId);
+    // A newer request (or a disconnect) overtook this one while it was checked.
+    if (request !== socket.data.viewRequest || !socket.connected) return;
     const ownChatRoom = socket.data.roomId ? `chat:${socket.data.roomId}` : null;
     [...socket.rooms].filter((r) => r.startsWith('chat:') && r !== ownChatRoom).forEach((r) => socket.leave(r));
-    socket.join(`chat:${channelId}`);
+    if (allowed) socket.join(`chat:${channelId}`);
+    else socket.emit('chat-denied', { channelId });
   });
 
   // Chat for whichever channel the client says it's viewing (its own room by

@@ -14,6 +14,9 @@ process.env.LIVEKIT_API_KEY = 'testkey';
 process.env.LIVEKIT_API_SECRET = 'test-secret-that-is-long-enough-for-hs256-0123456789';
 
 const MEMBER_CHANNELS = { 'token-member': ['chan-ok'] };
+// What migration 0005's is_server_channel() would say; 'no-rpc' stands for a
+// database where it isn't applied yet.
+const SERVER_CHANNELS = ['chan-ok', 'no-rpc'];
 
 const restServer = http.createServer((req, res) => {
   const token = (req.headers.authorization || '').replace('Bearer ', '');
@@ -22,7 +25,16 @@ const restServer = http.createServer((req, res) => {
   if (url.pathname === '/rest/v1/channels') {
     const wanted = (url.searchParams.get('id') || '').replace(/^eq\./, '');
     const allowed = MEMBER_CHANNELS[token] || [];
-    res.end(JSON.stringify(allowed.includes(wanted) ? [{ id: wanted }] : []));
+    res.end(JSON.stringify(allowed.filter((id) => !wanted || id === wanted).map((id) => ({ id }))));
+  } else if (url.pathname === '/rest/v1/rpc/is_server_channel') {
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      const id = JSON.parse(body).target_channel_id;
+      if (id === 'stalled') return;
+      if (id === 'no-rpc') res.statusCode = 404;
+      res.end(JSON.stringify(id === 'no-rpc' ? { message: 'function not found' } : SERVER_CHANNELS.includes(id)));
+    });
   } else if (url.pathname === '/auth/v1/user' && token === 'token-slow') {
     setTimeout(() => res.end(JSON.stringify({ id: 'user-slow', email: 'slow@example.test', user_metadata: {} })), 300);
   } else if (url.pathname === '/auth/v1/user') {
@@ -49,6 +61,16 @@ function connect() {
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const askWatch = (socket, payload) => new Promise((resolve) => socket.emit('livekit-watch-token', payload, resolve));
+const next = (socket, event) => new Promise((resolve) => socket.once(event, resolve));
+const inChat = (socket, channelId) => io.sockets.sockets.get(socket.id)?.rooms.has(`chat:${channelId}`);
+
+async function until(condition, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    assert.ok(Date.now() < deadline, `timed out waiting for ${condition}`);
+    await wait(10);
+  }
+}
 
 test.before(() => new Promise((resolve) => restServer.listen(REST_PORT, resolve)));
 
@@ -100,11 +122,15 @@ test('livekit-watch-token is rate limited', async () => {
 test('voice-occupancy tells watchers which socket is sharing', async () => {
   const alice = await connect();
   const watcher = await connect();
+  const joined = next(alice, 'existing-peers');
   alice.emit('join-room', { roomId: 'live-room', username: 'Alice' });
-  await wait(100);
+  await joined;
 
+  const watching = next(watcher, 'voice-occupancy-snapshot');
   watcher.emit('watch-server', { channelIds: ['live-room'] });
-  const update = new Promise((resolve) => watcher.on('voice-occupancy', resolve));
+  await watching;
+
+  const update = next(watcher, 'voice-occupancy');
   alice.emit('share-status', { purpose: 'screen', isSharing: true });
   const { channelId, occupants } = await update;
 
@@ -130,8 +156,74 @@ test('disconnecting while the account is being verified leaves nobody behind', a
   observer.close();
 });
 
+// Joins (or peeks at) a channel and records what the socket is told about its chat.
+async function chatter(roomId, accessToken) {
+  const socket = await connect();
+  socket.heard = [];
+  socket.denied = [];
+  socket.on('chat-message', (m) => socket.heard.push(m.text));
+  socket.on('chat-denied', (d) => socket.denied.push(d.channelId));
+  const joined = next(socket, 'existing-peers');
+  socket.emit('join-room', { roomId, username: roomId, accessToken });
+  socket.peers = await joined;
+  await until(() => socket.denied.length || inChat(socket, roomId));
+  return socket;
+}
+
+test('a server channel keeps its chat for members, while the room stays open', async () => {
+  const member = await chatter('chan-ok', 'token-member');
+  const guest = await chatter('chan-ok');
+  const peeker = await chatter('somewhere', 'token-stranger');
+  peeker.emit('view-channel', { channelId: 'chan-ok', accessToken: 'token-stranger' });
+  await until(() => peeker.denied.length);
+
+  assert.strictEqual(guest.peers.length, 1, 'the guest still gets into the room');
+  assert.deepStrictEqual([member.denied, guest.denied, peeker.denied], [[], ['chan-ok'], ['chan-ok']]);
+
+  member.emit('chat-message', { channelId: 'chan-ok', text: 'members only' });
+  guest.emit('chat-message', { channelId: 'chan-ok', text: 'from a guest' });
+  await until(() => member.heard.length);
+  await wait(150);
+  assert.deepStrictEqual([member.heard, guest.heard, peeker.heard], [['members only'], [], []]);
+
+  [member, guest, peeker].forEach((s) => s.close());
+});
+
+test('a member can peek at their channel, even without resending a token', async () => {
+  const member = await chatter('lounge', 'token-member');
+  member.emit('view-channel', { channelId: 'chan-ok' });
+  await until(() => inChat(member, 'chan-ok'));
+  member.emit('chat-message', { channelId: 'chan-ok', text: 'peeking' });
+  await until(() => member.heard.length);
+  assert.deepStrictEqual([member.denied, member.heard], [[], ['peeking']]);
+  member.close();
+});
+
+test('chat stays open in ad-hoc rooms, and before the migration is applied', async () => {
+  for (const roomId of ['adhoc-room', 'no-rpc']) {
+    const guest = await chatter(roomId);
+    guest.emit('chat-message', { channelId: roomId, text: 'hi' });
+    await until(() => guest.heard.length);
+    assert.deepStrictEqual([guest.denied, guest.heard], [[], ['hi']], roomId);
+    guest.close();
+  }
+});
+
+test('a stalled channel lookup holds up the chat, never the join', async () => {
+  const guest = await connect();
+  const joined = next(guest, 'existing-peers');
+  const started = Date.now();
+  guest.emit('join-room', { roomId: 'stalled', username: 'Guest' });
+  await joined;
+
+  assert.ok(Date.now() - started < 1500, 'the join did not wait for the lookup');
+  await until(() => inChat(guest, 'stalled'), 6000);
+  guest.close();
+});
+
 test.after(() => {
   io.close();
   server.close();
+  restServer.closeAllConnections();
   restServer.close();
 });

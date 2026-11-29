@@ -329,7 +329,7 @@ document.addEventListener('chat-visibility', updateChannelActiveHighlight);
 function peekChannelChat(channel) {
   if (viewingChannelId === channel.id) { openPanelIfClosed(); closeSidebarOnMobile(); return; }
   viewingChannelId = channel.id;
-  socket.emit('view-channel', { channelId: channel.id });
+  socket.emit('view-channel', { channelId: channel.id, accessToken: identity?.accessToken });
   setViewingChannel(channel.id, `#${channel.name}`);
   openPanelIfClosed();
   updateChannelActiveHighlight();

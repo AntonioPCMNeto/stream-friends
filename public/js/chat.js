@@ -44,6 +44,32 @@ let lastMessageTs = 0;
 let historyLoad = 0;
 let pendingLive = null;
 
+// A server channel's chat is members only (server.js canUseChat). One retry
+// with a freshly read token first: a member reconnecting after a long sleep
+// can have joined with an expired one.
+let retriedChannelId = null;
+let viewingLabel = '';
+
+function setChatLocked(locked) {
+  input.disabled = locked;
+  sendBtn.disabled = locked;
+  input.placeholder = locked ? 'Chat disponível só para membros do servidor' : `Enviar mensagem para ${viewingLabel}`;
+}
+
+async function handleChatDenied({ channelId }) {
+  if (channelId !== viewingChannelId) return;
+  if (retriedChannelId !== channelId) {
+    retriedChannelId = channelId;
+    const identity = await getIdentity().catch(() => null);
+    if (channelId !== viewingChannelId) return;
+    if (identity) {
+      socket.emit('view-channel', { channelId, accessToken: identity.accessToken });
+      return;
+    }
+  }
+  setChatLocked(true);
+}
+
 function isOpen() { return !panel.classList.contains('hidden'); }
 export const isChatOpen = isOpen;
 
@@ -101,7 +127,9 @@ function updateStreamsButton() {
 // for guests and for rooms that aren't a server channel).
 export function setViewingChannel(channelId, label) {
   viewingChannelId = channelId;
-  input.placeholder = `Enviar mensagem para ${label}`;
+  viewingLabel = label;
+  retriedChannelId = null;
+  setChatLocked(false);
   titleEl.textContent = label;
   messagesEl.innerHTML = '';
   lastAuthor = null;
@@ -273,6 +301,12 @@ export function initChat(theSocket) {
   socket = theSocket;
 
   window.addEventListener('focus', () => { if (missedCount) reportMissed(0); });
+  socket.on('chat-denied', handleChatDenied);
+  // A reconnect is judged afresh, retry included.
+  socket.on('connect', () => {
+    retriedChannelId = null;
+    setChatLocked(false);
+  });
 
   socket.on('chat-message', ({ channelId, username, avatar, text, ts }) => {
     setAvatarUrl(username, avatar);
