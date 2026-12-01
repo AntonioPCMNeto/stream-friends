@@ -326,6 +326,18 @@ async function nativeTargetArgs(sourceId) {
   return ['--point', `${Math.round(point.x)},${Math.round(point.y)}`];
 }
 
+// What the helper reports (events, one stats line a second, its stderr) is kept in
+// userData, so a bad share can be looked at afterwards.
+const NATIVE_LOG_MAX_BYTES = 5 * 1024 * 1024;
+function openNativeLog() {
+  const file = path.join(app.getPath('userData'), 'native-helper.log');
+  let flags = 'a';
+  try { if (fs.statSync(file).size > NATIVE_LOG_MAX_BYTES) flags = 'w'; } catch { /* not there yet */ }
+  const log = fs.createWriteStream(file, { flags });
+  log.on('error', () => {});
+  return log;
+}
+
 function startNativeShare({ url, token, sourceId, fps, kbps, height }) {
   stopNativeShare();
   const exe = nativeHelperPath();
@@ -340,6 +352,10 @@ function startNativeShare({ url, token, sourceId, fps, kbps, height }) {
       '--fps', String(num(fps, 1, 120, 60)), '--kbps', String(num(kbps, 1500, 100000, 8000)), '--height', String(num(height, 0, 4320, 0)),
     ], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     nativeHelper = child;
+    const log = openNativeLog();
+    // A connection error may quote the server URL, so the join token is masked.
+    const record = (text) => { if (!log.writableEnded) log.write(`${new Date().toISOString()} ${text.replaceAll(token, '<token>')}\n`); };
+    record(`start ${target.join(' ')} fps=${fps} kbps=${kbps} height=${height}`);
 
     let settled = false;
     const settle = (result) => {
@@ -360,14 +376,18 @@ function startNativeShare({ url, token, sourceId, fps, kbps, height }) {
         pending = pending.slice(newline + 1);
         let event;
         try { event = JSON.parse(line); } catch { continue; }
+        record(line);
         if (event.event === 'started') settle({ ok: true, width: event.width, height: event.height, encoder: event.encoder });
         else if (event.event === 'error') settle({ ok: false, reason: String(event.message || 'error').slice(0, 300) });
         if (nativeHelper === child) mainWindow?.webContents.send('native-share:event', event);
       }
     });
     child.stdout.on('error', () => {});
-    child.stderr.on('data', () => {});
+    child.stderr.on('data', (chunk) => record(`stderr ${chunk.toString().trimEnd()}`));
+    child.stderr.on('error', () => {});
     child.stdin.on('error', () => {});
+    // 'close' comes after the last output has been read.
+    child.on('close', (code) => { record(`exit ${code}`); log.end(); });
     child.on('error', () => settle({ ok: false, reason: 'spawn-failed' }));
     child.on('exit', (code) => {
       settle({ ok: false, reason: `exit-${code}` });

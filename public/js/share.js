@@ -250,8 +250,9 @@ async function captureNative(pick, framerate, audioConstraint) {
     height,
     kbps: state.videoBitrateKbps || 8000,
     audioTracks,
-    onLost: () => {
-      showToast('A captura de tela nativa parou. Compartilhe a tela de novo.', 'error');
+    onLost: ({ event }) => {
+      // Closing the shared window ends the share, as it does in a regular capture.
+      if (event !== 'source-closed') showToast('A captura de tela nativa parou. Compartilhe a tela de novo.', 'error');
       stopSharing();
     },
   });

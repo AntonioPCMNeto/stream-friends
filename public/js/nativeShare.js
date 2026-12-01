@@ -21,7 +21,7 @@ function onHelperEvent(event) {
   if (!state.nativeScreen) return;
   if (event.event === 'stats') {
     state.nativeStats = event;
-  } else if (event.event === 'disconnected' || event.event === 'exited' || event.event === 'error') {
+  } else if (['source-closed', 'disconnected', 'exited', 'error'].includes(event.event)) {
     lostHandler?.(event);
   }
 }

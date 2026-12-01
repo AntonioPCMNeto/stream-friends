@@ -654,7 +654,11 @@ async function pollStats() {
       stopFrameCounter(purpose);
       const n = state.nativeStats;
       if (n && isStatsVisible('local:screen')) {
-        updateTileStats('local:screen', `${state.nativeSize?.width}×${state.nativeSize?.height} · ${n.encoded_fps}fps · ${n.kbps}kbps · H264 · nativo · HW enc`);
+        let note = ` · p99 ${n.gap_p99_ms}ms`;
+        if (n.rtt_ms != null) note += ` · rtt ${n.rtt_ms}ms`;
+        if (n.loss_pct >= NET_LOSS_WARN_PCT) note += ` · ⚠loss ${n.loss_pct}%`;
+        // The helper's size, which it lowers while the connection can't carry the full one.
+        updateTileStats('local:screen', `${n.width}×${n.height} · ${n.encoded_fps}fps · ${n.kbps}kbps · H264 · nativo · HW enc${note}`);
       }
     } else if (localStreamFor(purpose)) {
       // No viewer connected for this purpose — no outbound RTP. Read

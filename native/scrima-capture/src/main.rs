@@ -50,11 +50,12 @@ fn bench(args: HashMap<String, String>) -> Result<()> {
         }),
     )?;
     println!("{}x{} @ {} fps, {} kbps, encoder: {}, tune: {}", handle.width, handle.height, cfg.fps, cfg.kbps, handle.encoder, tuning::describe(tuning::get()));
-    println!("sec  cap  rate-drop  mbox-drop  enc  key  kbps  lat-avg  lat-max");
+    println!("sec  cap  rate-drop  mbox-drop  enc  key  kbps  lat-avg  lat-max  gap-p99  gap-max  qp-floor");
+    let mut gaps: Vec<u32> = Vec::new();
     let c = &handle.ctl.counters;
     let start = Instant::now();
     let (mut pc, mut pr, mut pm, mut pe, mut pk, mut pb, mut pl) = (0, 0, 0, 0, 0, 0, 0);
-    while start.elapsed() < Duration::from_secs(seconds) {
+    while start.elapsed() < Duration::from_secs(seconds) && !handle.is_finished() {
         std::thread::sleep(Duration::from_secs(1));
         let (cap, rd, md, enc, key, bytes, lat) = (
             c.captured.load(Ordering::Relaxed),
@@ -66,8 +67,12 @@ fn bench(args: HashMap<String, String>) -> Result<()> {
             c.lat_us_sum.load(Ordering::Relaxed),
         );
         let de = enc - pe;
+        let mut new_gaps = std::mem::take(&mut *c.gaps_us.lock().unwrap());
+        let p99 = pipeline::percentile(&mut new_gaps, 99);
+        let max = new_gaps.last().copied().unwrap_or(0);
+        gaps.append(&mut new_gaps);
         println!(
-            "{:>3}  {:>3}  {:>9}  {:>9}  {:>3}  {:>3}  {:>4}  {:>6.1}ms {:>6.1}ms",
+            "{:>3}  {:>3}  {:>9}  {:>9}  {:>3}  {:>3}  {:>4}  {:>5.1}ms  {:>5.1}ms  {:>5.1}ms  {:>5.1}ms  {:>8}",
             start.elapsed().as_secs(),
             cap - pc,
             rd - pr,
@@ -77,12 +82,22 @@ fn bench(args: HashMap<String, String>) -> Result<()> {
             (bytes - pb) * 8 / 1000,
             if de > 0 { (lat - pl) as f64 / de as f64 / 1000.0 } else { 0.0 },
             c.lat_us_max.swap(0, Ordering::Relaxed) as f64 / 1000.0,
+            p99 as f64 / 1000.0,
+            max as f64 / 1000.0,
+            c.qp_floor.load(Ordering::Relaxed),
         );
         (pc, pr, pm, pe, pk, pb, pl) = (cap, rd, md, enc, key, bytes, lat);
     }
     let total = c.encoded.load(Ordering::Relaxed);
-    handle.stop()?;
-    println!("TOTAL {seconds}s: encoded {total} => {:.1} fps", total as f64 / seconds as f64);
+    let ran = start.elapsed().as_secs_f64();
+    let bytes = c.bytes.load(Ordering::Relaxed);
+    let exit = handle.stop()?;
+    println!("TOTAL {ran:.0}s: encoded {total} => {:.1} fps, {:.0} kbps", total as f64 / ran, bytes as f64 * 8.0 / 1000.0 / ran);
+    let mut at = |pct| pipeline::percentile(&mut gaps, pct) as f64 / 1000.0;
+    println!("frame gap: p50 {:.1} ms, p99 {:.1} ms, max {:.1} ms", at(50), at(99), at(100));
+    if exit == pipeline::Exit::SourceClosed {
+        println!("the captured window or monitor went away");
+    }
     Ok(())
 }
 
