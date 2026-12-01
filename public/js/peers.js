@@ -1,13 +1,13 @@
 import { iceServers } from './iceServers.js';
 import { state } from './state.js';
-import { renderTiles, updateTileStats, isStatsVisible, isLocalPreviewOn, isManuallyHidden } from './tiles.js';
+import { renderTiles, updateTileStats, isStatsVisible, isLocalPreviewOn, isManuallyHidden, frameGapP99 } from './tiles.js';
 import { showToast } from './toast.js';
 import { refreshParticipants } from './participants.js';
 import { setAvatarUrl } from './identity.js';
 import {
   initSfu, beginTransport, disconnectSfu, transportMode, transportDecided,
   publishStream, unpublishStream, replacePublishedStream, getPublishedVideoSender, autoBitrateKbps,
-  hasSfuViewers, sfuViewerCount, setSfuWatching, collectSfuStats,
+  hasSfuViewers, sfuViewerCount, setSfuWatching, collectSfuStats, smoothScreenPlayout,
 } from './sfu.js';
 
 const PURPOSES = ['screen', 'webcam'];
@@ -184,6 +184,7 @@ function getOrCreatePeerConnection(peerId, purpose) {
   // track) comes in under a different stream id and would otherwise orphan
   // the video tile.
   pc.ontrack = (event) => {
+    if (purpose === 'screen') smoothScreenPlayout(event.receiver);
     let stream = state.streams.get(key);
     if (!stream) {
       stream = new MediaStream();
@@ -468,6 +469,7 @@ function netSample(key, direction, report, statsReport) {
     cur = {
       lost: report.packetsLost || 0, packets: report.packetsReceived || 0, nack: report.nackCount || 0,
       pli: report.pliCount || 0, freezes: report.freezeCount || 0, dropped: report.framesDropped || 0,
+      bufferSeconds: report.jitterBufferDelay || 0, buffered: report.jitterBufferEmittedCount || 0,
     };
     jitter = report.jitter;
   } else {
@@ -492,6 +494,10 @@ function netSample(key, direction, report, statsReport) {
   const pli = delta('pli');
   const freezes = delta('freezes');
   const dropped = delta('dropped');
+  // How long frames waited in the jitter buffer, and how evenly they reach the screen.
+  const buffered = direction === 'in' ? delta('buffered') : 0;
+  const bufferMs = buffered > 0 ? Math.round((delta('bufferSeconds') * 1000) / buffered) : null;
+  const gapP99 = direction === 'in' ? frameGapP99(key) : null;
 
   const lossy = lossPct >= NET_LOSS_WARN_PCT;
   const now = performance.now();
@@ -500,11 +506,14 @@ function netSample(key, direction, report, statsReport) {
     const ms = (s) => (s != null ? Math.round(s * 1000) : '?');
     console.log(
       `[net:${direction === 'in' ? 'watch' : 'send'} ${key}] loss=${lossPct.toFixed(1)}% (${lost} pkts) nack=${nack} pli=${pli} ` +
-      `freezes=${cur.freezes}(+${freezes}) dropped=+${dropped} jitter=${ms(jitter)}ms rtt=${ms(rtt)}ms`
+      `freezes=${cur.freezes}(+${freezes}) dropped=+${dropped} jitter=${ms(jitter)}ms rtt=${ms(rtt)}ms` +
+      (direction === 'in' ? ` buffer=${bufferMs ?? '?'}ms gapP99=${gapP99 != null ? Math.round(gapP99) : '?'}ms` : '')
     );
   }
 
   let note = '';
+  if (gapP99 != null) note += ` · p99 ${Math.round(gapP99)}ms`;
+  if (bufferMs != null) note += ` · buffer ${bufferMs}ms`;
   if (lossy) note += ` · ⚠loss ${lossPct.toFixed(1)}%`;
   if (cur.freezes > 0) note += ` · ❄${cur.freezes} freeze${cur.freezes === 1 ? '' : 's'}`;
   return note;
