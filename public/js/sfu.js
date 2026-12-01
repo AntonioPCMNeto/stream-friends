@@ -110,6 +110,15 @@ function purposeOfSource(source) {
   return null;
 }
 
+// A screen share is only watched, so a little delay is worth fewer hitches: the
+// browser holds at least this much before playing, which absorbs packets that
+// arrive unevenly. Video and its audio get the same so they stay together.
+const SCREEN_JITTER_TARGET_MS = 100;
+
+export function smoothScreenPlayout(receiver) {
+  if (receiver && 'jitterBufferTarget' in receiver) receiver.jitterBufferTarget = SCREEN_JITTER_TARGET_MS;
+}
+
 function wireRoom(r, onDisconnected) {
   const { RoomEvent, Track } = lk;
 
@@ -123,6 +132,7 @@ function wireRoom(r, onDisconnected) {
     }
     const purpose = purposeOfSource(publication.source);
     if (!purpose) return;
+    if (purpose === 'screen') smoothScreenPlayout(track.receiver);
     const key = `${peerOf(participant.identity)}:${purpose}`;
     let stream = state.streams.get(key);
     if (!stream) {

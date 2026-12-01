@@ -269,6 +269,7 @@ function createTile(isLocal, key) {
   infoBtn.onclick = () => {
     const on = tile.classList.toggle('stats-visible');
     infoBtn.setAttribute('aria-pressed', String(on));
+    if (on && !isLocal) collectFrameGaps(tile);
     refreshCaptureThrottle();
   };
   actions.appendChild(infoBtn);
@@ -371,6 +372,42 @@ export function renderTiles() {
     const labelEl = tile.querySelector('.tile-label');
     if (labelEl.textContent !== label) labelEl.textContent = label;
   }
+}
+
+const MAX_GAP_SAMPLES = 600; // about 10 s at 60 fps
+const GAP_PAUSE_MS = 2000; // longer than this is a hidden window or stream, not stutter
+
+// Intervals between the frames a remote tile actually puts on screen, collected
+// only while its badge is open.
+function collectFrameGaps(tile) {
+  const video = tile.querySelector('video');
+  if (!video.requestVideoFrameCallback || tile.frameGaps) return;
+  tile.frameGaps = [];
+  let last = null;
+  const onFrame = (_now, frame) => {
+    if (!tile.classList.contains('stats-visible')) {
+      tile.frameGaps = null;
+      return;
+    }
+    // A busy page can skip callbacks, so the time is shared among the frames it covers.
+    const frames = last ? frame.presentedFrames - last.presentedFrames : 0;
+    if (frames > 0) {
+      const gap = (frame.presentationTime - last.presentationTime) / frames;
+      if (gap < GAP_PAUSE_MS) tile.frameGaps.push(gap);
+      if (tile.frameGaps.length > MAX_GAP_SAMPLES) tile.frameGaps.shift();
+    }
+    last = frame;
+    video.requestVideoFrameCallback(onFrame);
+  };
+  video.requestVideoFrameCallback(onFrame);
+}
+
+// 99th percentile of those intervals in ms, or null before there is any.
+export function frameGapP99(key) {
+  const gaps = tiles.get(key)?.frameGaps;
+  if (!gaps?.length) return null;
+  const sorted = [...gaps].sort((a, b) => a - b);
+  return sorted[Math.ceil(sorted.length * 0.99) - 1];
 }
 
 // Whether the viewer has the ℹ️ badge open on this tile. peers.js uses it to
